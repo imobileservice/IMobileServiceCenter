@@ -1,12 +1,14 @@
 import { Request, Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
 import { asyncHandler } from '../utils/async-handler'
+import { selectInChunks } from '../utils/chunked-select'
 import {
   addModelsToBrandCatalogue,
   COMPAT_TABLE_MISSING,
   MODEL_SELECT,
   isMissingRelation,
   loadCompatibilityMap,
+  matchOwnModel,
   normalizeModelName,
   setProductCompatibility,
   shapeModel,
@@ -339,7 +341,7 @@ export const bulkProductCompatibilityHandler = asyncHandler(async (req: Request,
     return res.status(400).json({ error: 'Too many products in one request' })
   }
 
-  const map = await loadCompatibilityMap(supabase, ids)
+  const map = await loadCompatibilityMap(supabase, ids, { strict: true })
   const compatibility: Record<string, any[]> = {}
   for (const id of ids) {
     compatibility[id] = map.get(id) || []
@@ -354,6 +356,9 @@ export const bulkProductCompatibilityHandler = asyncHandler(async (req: Request,
  * Products already compatible with any of these phones, with their stock - so
  * the product form can let a new product that is the same part (Narzo 20
  * Display = Oppo A17K Display) share the stock of the one already on the shelf.
+ *
+ * A product named after the phone counts too: "Samsung A50 Charging PCB" fits a
+ * Samsung A50 even if nobody has ticked it. `match` says which kind it is.
  */
 export const productsForPhoneModelsHandler = asyncHandler(async (req: Request, res: Response) => {
   const supabase = getSupabaseAdmin()
@@ -365,36 +370,79 @@ export const productsForPhoneModelsHandler = asyncHandler(async (req: Request, r
 
   if (ids.length === 0) return res.json({ products: [] })
 
-  const { data: links, error } = await supabase
-    .from('product_compatibility')
-    .select('product_id')
-    .in('phone_model_id', ids)
+  const { data: links, error } = await selectInChunks(ids, (chunk) =>
+    supabase
+      .from('product_compatibility')
+      .select('product_id, phone_model_id')
+      .in('phone_model_id', chunk)
+      .order('product_id')
+      .order('phone_model_id')
+  )
 
   if (error) {
     if (isMissingRelation(error)) return res.json({ products: [] })
     return res.status(500).json({ error: error.message })
   }
 
-  const productIds = Array.from(new Set((links || []).map((l: any) => l.product_id)))
+  const matchById = new Map<string, 'linked' | 'name' | 'part_of_name'>()
+  for (const link of links) matchById.set(link.product_id, 'linked')
+
+  const { data: phoneRows, error: phoneError } = await supabase
+    .from('phone_models')
+    .select('id, name, brands:brand_id (name)')
+    .in('id', ids)
+  if (phoneError) return res.status(500).json({ error: phoneError.message })
+
+  const phones = (phoneRows || []).map((row: any) => ({
+    name: String(row.name || ''),
+    brand: String((Array.isArray(row.brands) ? row.brands[0] : row.brands)?.name || ''),
+  }))
+  const brands = Array.from(new Set(phones.map((phone) => phone.brand).filter(Boolean)))
+  const sameBrand = await Promise.all(
+    brands.map((brand) =>
+      supabase
+        .from('products')
+        .select('id, brand, specs')
+        .ilike('brand', brand.replace(/[\\%_]/g, '\\$&'))
+    )
+  )
+  for (const { data, error: brandError } of sameBrand) {
+    if (brandError) return res.status(500).json({ error: brandError.message })
+    for (const product of data || []) {
+      if (matchById.has(product.id)) continue
+      const matches = phones.map((phone) => matchOwnModel(product, phone))
+      const match = matches.includes('name') ? 'name' : matches.find(Boolean)
+      if (match) matchById.set(product.id, match)
+    }
+  }
+
+  const productIds = Array.from(matchById.keys())
   if (productIds.length === 0) return res.json({ products: [] })
 
-  const [{ data: products, error: productError }, { data: stock }] = await Promise.all([
-    supabase.from('products').select('id, name, category_id, stock').in('id', productIds),
-    supabase
-      .from('inv_stock')
-      .select('product_id, quantity, qty_meegoda, qty_padukka, qty_padukka_new')
-      .in('product_id', productIds),
+  const [{ data: products, error: productError }, { data: stock, error: stockError }] = await Promise.all([
+    selectInChunks(productIds, (chunk) =>
+      supabase.from('products').select('id, name, category_id, stock').in('id', chunk).order('id')
+    ),
+    selectInChunks(productIds, (chunk) =>
+      supabase
+        .from('inv_stock')
+        .select('product_id, quantity, qty_meegoda, qty_padukka, qty_padukka_new')
+        .in('product_id', chunk)
+        .order('product_id')
+    ),
   ])
 
-  if (productError) return res.status(500).json({ error: productError.message })
+  const readError = productError || stockError
+  if (readError) return res.status(500).json({ error: readError.message })
 
-  const stockById = new Map((stock || []).map((s: any) => [s.product_id, s]))
+  const stockById = new Map(stock.map((s: any) => [s.product_id, s]))
   return res.json({
-    products: (products || []).map((p: any) => {
+    products: products.map((p: any) => {
       const row: any = stockById.get(p.id)
       return {
         id: p.id,
         name: p.name,
+        match: matchById.get(p.id),
         category_id: p.category_id,
         stock: row ? Number(row.quantity) || 0 : Number(p.stock) || 0,
         qty_meegoda: Number(row?.qty_meegoda) || 0,
@@ -410,7 +458,7 @@ export const getProductCompatibilityHandler = asyncHandler(async (req: Request, 
   const supabase = getSupabaseAdmin()
   const { id } = req.params
 
-  const map = await loadCompatibilityMap(supabase, [id])
+  const map = await loadCompatibilityMap(supabase, [id], { strict: true })
   return res.json({ models: map.get(id) || [] })
 })
 

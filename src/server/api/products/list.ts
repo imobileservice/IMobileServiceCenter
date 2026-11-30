@@ -7,6 +7,7 @@ import {
   loadCompatibilityMap,
   pickCustomerModel,
 } from '../utils/compatibility'
+import { mergeNewestFirst, orPattern, selectInChunks } from '../utils/chunked-select'
 import { encodeListing } from '../utils/listing-token'
 
 /**
@@ -109,22 +110,8 @@ export async function listHandler(req: Request, res: Response) {
       }
     }
 
-    // Build query - join with categories and inventory stock
-    let query = supabase
-      .from('products')
-      .select(`
-        *,
-        categories:category_id (
-          id,
-          name,
-          slug
-        ),
-        inv_stock (
-          quantity
-        )
-      `)
-
     // Filter by category slug (using category_id join)
+    let categoryId: string | null = null
     if (category) {
       // First, get category_id from slug
       const { data: categoryData, error: categoryError } = await supabase
@@ -139,56 +126,77 @@ export async function listHandler(req: Request, res: Response) {
         return res.json({ data: [] })
       }
 
-      query = query.eq('category_id', categoryData.id)
+      categoryId = categoryData.id
     }
 
-    if (brand) {
-      query = query.ilike('brand', brand as string)
+    // Every filter except search and phone - join with categories and stock
+    const baseQuery = () => {
+      let query = supabase
+        .from('products')
+        .select(`
+          *,
+          categories:category_id (
+            id,
+            name,
+            slug
+          ),
+          inv_stock (
+            quantity
+          )
+        `)
+        .order('created_at', { ascending: false })
+
+      if (categoryId) query = query.eq('category_id', categoryId)
+      if (brand) query = query.ilike('brand', brand as string)
+      if (condition) query = query.eq('condition', condition as string)
+      if (minPrice) query = query.gte('price', Number(minPrice))
+      if (maxPrice) query = query.lte('price', Number(maxPrice))
+      return query
     }
 
-    if (condition) {
-      query = query.eq('condition', condition as string)
-    }
-
-    if (compatibleOnlyIds) {
-      query = query.in('id', compatibleOnlyIds)
-    }
+    let data: any[] = []
+    let error: any = null
 
     if (search) {
-      // Existing behaviour (name / description / specs.model) is kept exactly
-      // as-is; SKU and phone-model matches are added on top so a search for
-      // "Redmi Note 8 display" also finds a display merely *compatible* with it.
+      // Name / description / specs.model / SKU, plus phone-model matches so a
+      // search for "Redmi Note 8 display" also finds a display merely
+      // *compatible* with it. Those are read in chunks: a broad search matches
+      // hundreds of them, too many ids for one request.
+      const pattern = orPattern(String(search))
       const clauses = [
-        `name.ilike.%${search}%`,
-        `description.ilike.%${search}%`,
-        `specs->>model.ilike.%${search}%`,
+        `name.ilike.${pattern}`,
+        `description.ilike.${pattern}`,
+        `specs->>model.ilike.${pattern}`,
       ]
 
       if (await hasSkuColumn(supabase)) {
-        clauses.push(`sku.ilike.%${search}%`)
+        clauses.push(`sku.ilike.${pattern}`)
       }
 
       const matchedModelIds = await findMatchingModelIds(supabase as any, String(search))
-      if (matchedModelIds.length > 0) {
-        for (const id of matchedModelIds) shopperModelIds.add(id)
-        const compatibleIds = await findCompatibleProductIds(supabase as any, matchedModelIds)
-        if (compatibleIds.length > 0) {
-          clauses.push(`id.in.(${compatibleIds.join(',')})`)
-        }
+      for (const id of matchedModelIds) shopperModelIds.add(id)
+      const compatibleIds = await findCompatibleProductIds(supabase as any, matchedModelIds)
+
+      const [byText, byPhone] = await Promise.all([
+        baseQuery().or(clauses.join(',')),
+        selectInChunks(compatibleIds, (chunk) => baseQuery().in('id', chunk)),
+      ])
+      error = byText.error || byPhone.error
+      data = mergeNewestFirst(byText.data || [], byPhone.data)
+
+      if (compatibleOnlyIds) {
+        const allowed = new Set(compatibleOnlyIds)
+        data = data.filter((product) => allowed.has(product.id))
       }
-
-      query = query.or(clauses.join(','))
+    } else if (compatibleOnlyIds) {
+      const byPhone = await selectInChunks(compatibleOnlyIds, (chunk) => baseQuery().in('id', chunk))
+      error = byPhone.error
+      data = mergeNewestFirst(byPhone.data, [])
+    } else {
+      const all = await baseQuery()
+      error = all.error
+      data = all.data || []
     }
-
-    if (minPrice) {
-      query = query.gte('price', Number(minPrice))
-    }
-
-    if (maxPrice) {
-      query = query.lte('price', Number(maxPrice))
-    }
-
-    const { data, error } = await query.order('created_at', { ascending: false })
 
     if (error) {
       return res.status(500).json({
@@ -202,11 +210,15 @@ export async function listHandler(req: Request, res: Response) {
     if (data && data.length > 0) {
       const productIds = data.map((p: any) => p.id)
 
-      const { data: imagesData } = await supabase
-        .from('product_images')
-        .select('product_id, url, display_order, is_primary')
-        .in('product_id', productIds)
-        .order('display_order', { ascending: true })
+      const { data: imagesData, error: imagesError } = await selectInChunks(productIds, (chunk) =>
+        supabase
+          .from('product_images')
+          .select('id, product_id, url, display_order, is_primary')
+          .in('product_id', chunk)
+          .order('display_order', { ascending: true })
+          .order('id')
+      )
+      if (imagesError) console.warn('[Products API] Image lookup failed:', imagesError.message)
 
       // Compatible phone models per product (empty map when not migrated yet)
       const compatibilityMap = await loadCompatibilityMap(supabase as any, productIds)

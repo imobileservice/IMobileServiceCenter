@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express'
 import { getSupabaseAdmin } from './supabase-admin'
 import { allowedCashierCategoryIds, cashierCanSeeProduct, cashierCategoryLabel } from '../utils/cashier-catalog-access'
+import { mergeNewestFirst, orPattern, selectInChunks } from '../utils/chunked-select'
 import {
   findCompatibleProductIds,
   findMatchingModelIds,
@@ -33,54 +34,54 @@ router.get('/', async (req: Request, res: Response) => {
     const supabase = getSupabaseAdmin()
     const { search, category } = req.query
 
-    let query = supabase
-      .from('products')
-      .select(`
-        *,
-        inv_stock (
-          quantity,
-          qty_meegoda,
-          qty_padukka,
-          qty_padukka_new,
-          low_stock_threshold
-        ),
-        product_images (
-          url,
-          is_primary,
-          display_order
-        )
-      `)
-      .order('created_at', { ascending: false })
-    if (req.cashierCatalogRestricted) query = query.in('category_id', allowedCashierCategoryIds)
+    const baseQuery = () => {
+      let query = supabase
+        .from('products')
+        .select(`
+          *,
+          inv_stock (
+            quantity,
+            qty_meegoda,
+            qty_padukka,
+            qty_padukka_new,
+            low_stock_threshold
+          ),
+          product_images (
+            url,
+            is_primary,
+            display_order
+          )
+        `)
+        .order('created_at', { ascending: false })
+      if (req.cashierCatalogRestricted) query = query.in('category_id', allowedCashierCategoryIds)
+      if (category && typeof category === 'string') query = query.eq('category_id', category)
+      return query
+    }
 
     // Phone models matching the search text, so "A02" also finds the display
     // that is merely COMPATIBLE with an A02 (stocked as "M02 Display").
     let matchedModelIds: string[] = []
+    let data: any[]
 
-    if (search && typeof search === 'string') {
+    if (search && typeof search === 'string' && search.trim()) {
       matchedModelIds = await findMatchingModelIds(supabase, search)
       const compatibleIds = await findCompatibleProductIds(supabase, matchedModelIds)
+      const pattern = orPattern(search)
 
-      // Existing clauses are unchanged; compatibility is added on top.
-      const clauses = [
-        `name.ilike.%${search}%`,
-        `barcode.ilike.%${search}%`,
-        `specs->>model.ilike.%${search}%`,
-      ]
-      if (compatibleIds.length > 0) {
-        clauses.push(`id.in.(${compatibleIds.join(',')})`)
-      }
-
-      query = query.or(clauses.join(','))
+      // Compatible products are read on their own, in chunks: a broad search
+      // matches hundreds of them, too many ids for one request.
+      const [byText, byPhone] = await Promise.all([
+        baseQuery().or(`name.ilike.${pattern},barcode.ilike.${pattern},specs->>model.ilike.${pattern}`),
+        selectInChunks(compatibleIds, (chunk) => baseQuery().in('id', chunk)),
+      ])
+      if (byText.error) throw byText.error
+      if (byPhone.error) throw byPhone.error
+      data = mergeNewestFirst(byText.data || [], byPhone.data)
+    } else {
+      const all = await baseQuery()
+      if (all.error) throw all.error
+      data = all.data || []
     }
-
-    if (category && typeof category === 'string') {
-      query = query.eq('category_id', category)
-    }
-
-    const { data, error } = await query
-
-    if (error) throw error
 
     // Debug log to see raw data from Supabase
     console.log(`[Inventory Products] Fetched ${data?.length || 0} products. First product inv_stock:`, data?.[0]?.inv_stock);

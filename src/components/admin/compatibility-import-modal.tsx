@@ -5,6 +5,7 @@ import { motion } from "framer-motion"
 import { Check, FileSpreadsheet, Loader2, Plus, Search, Table2, Upload, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { COMPATIBLE_PARTS, compatiblePartOf, type CompatiblePartKey } from "@/config/compatible-parts"
 import { getApiUrl } from "@/lib/utils/api"
 import { phoneModelsService, type PhoneModel } from "@/lib/supabase/services/phone-models"
 import { toast } from "sonner"
@@ -12,9 +13,10 @@ import { toast } from "sonner"
 /**
  * "One product -> many phone models", two ways of doing the same job:
  *
- *   Manual   a two column table - the display on the left, the phones it fits
- *            on the right, ticked one or more at a time. Best for a handful of
- *            products, or for fixing one afterwards.
+ *   Manual   a two column table - the part on the left (display, battery,
+ *            on off ribbon, charging PCB), the phones it fits on the right,
+ *            ticked one or more at a time. Best for a handful of products, or
+ *            for fixing one afterwards.
  *
  *   Excel    SKU | Product | Compatible Models, pasted or uploaded as .csv.
  *            Best for the first bulk load of a whole shelf.
@@ -59,7 +61,8 @@ export interface CompatibilityProduct {
 }
 
 const SAMPLE = `SKU\tProduct\tCompatible Models
-DSP001\tDisplay A\tRedmi Note 8, Redmi Note 8T, Redmi Note 9, Redmi Note 9S`
+DSP001\tDisplay A\tRedmi Note 8, Redmi Note 8T, Redmi Note 9, Redmi Note 9S
+PCB001\tSamsung A50 Charging PCB\tSamsung A50, Samsung A30s`
 
 /** Split one CSV/TSV line, honouring "quoted, values". */
 function splitLine(line: string, delimiter: string): string[] {
@@ -143,17 +146,6 @@ function parseSheet(text: string): { rows: ParsedRow[]; error?: string } {
   return { rows }
 }
 
-/**
- * Is this product a display?
- *
- * The catalogue names them plainly ("Samsung A32 4G Incell Display") and files
- * them under a display category, so either signal is enough. Written as one
- * test so the manual table and anything added later stay in agreement.
- */
-export function isDisplay(name?: string | null, category?: string | null): boolean {
-  return /display|lcd|screen/i.test(`${name || ""} ${category || ""}`)
-}
-
 /** Same ids in any order? Used to spot which rows actually changed. */
 function sameSet(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false
@@ -193,12 +185,15 @@ export default function CompatibilityImportModal({
   const [saved, setSaved] = useState<Record<string, string[]>>({})
   /** What the admin has ticked, per product id. */
   const [draft, setDraft] = useState<Record<string, string[]>>({})
+  /** The saved lists could not be read, so there is nothing safe to edit. */
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [partFilter, setPartFilter] = useState<CompatiblePartKey | "all">("all")
   const [productSearch, setProductSearch] = useState("")
   const [brandFilter, setBrandFilter] = useState("")
   const [openRow, setOpenRow] = useState<string | null>(null)
   const [modelSearch, setModelSearch] = useState("")
   const [saving, setSaving] = useState(false)
-  // "The phone this display fits is not in the list yet" - typed in here rather
+  // "The phone this part fits is not in the list yet" - typed in here rather
   // than in a second screen, then ticked on the open row straight away.
   const [showNewModel, setShowNewModel] = useState(false)
   const [newModelBrand, setNewModelBrand] = useState("")
@@ -213,12 +208,16 @@ export default function CompatibilityImportModal({
   }, [models])
 
   /**
-   * Only displays go in the left column. A power bank or a charging cable has
-   * no "which phone does this fit" question, and listing them buries the 200+
-   * displays this screen exists for.
+   * Only the parts matched to phones go in the left column. A power bank or a
+   * charging cable has no "which phone does this fit" question, and listing
+   * them buries the parts this screen exists for.
    */
-  const displayProducts = useMemo(
-    () => products.filter((p) => isDisplay(p.name, p.category)),
+  const partProducts = useMemo(
+    () =>
+      products.flatMap((product) => {
+        const part = compatiblePartOf(product.name, product.category)
+        return part ? [{ ...product, part }] : []
+      }),
     [products]
   )
 
@@ -227,23 +226,23 @@ export default function CompatibilityImportModal({
    *
    * The migration seeded phone_models from every product's specs.model, so the
    * catalogue also picked up accessory names ("Aspor A337 30000mah"). A brand
-   * that the shop stocks a display for is a phone brand; one that only ever
+   * that the shop stocks a part for is a phone brand; one that only ever
    * appears on power banks is not - so its entries are hidden here rather than
    * deleted, which keeps the data intact if it turns out to be wanted.
    */
   const phoneBrandNames = useMemo(() => {
     const names = new Set<string>()
-    for (const product of displayProducts) {
+    for (const product of partProducts) {
       if (product.brand) names.add(String(product.brand).trim().toLowerCase())
     }
     return names
-  }, [displayProducts])
+  }, [partProducts])
 
   const phoneModels = useMemo(() => {
-    // Anything already ticked on a display stays offered, whatever its brand -
+    // Anything already ticked on a part stays offered, whatever its brand -
     // hiding a model that is in use would look like data loss.
     const inUse = new Set<string>()
-    for (const product of displayProducts) {
+    for (const product of partProducts) {
       for (const id of draft[product.id] || []) inUse.add(id)
     }
 
@@ -251,24 +250,29 @@ export default function CompatibilityImportModal({
       (model) =>
         inUse.has(model.id) || phoneBrandNames.has((model.brand_name || "").trim().toLowerCase())
     )
-  }, [models, phoneBrandNames, displayProducts, draft])
+  }, [models, phoneBrandNames, partProducts, draft])
 
   /**
-   * Load the phone model catalogue and each display's current model list.
+   * Load the phone model catalogue and each part's current model list.
    * The bulk endpoint takes 500 ids at a time, so the products are chunked.
+   *
+   * Saving a row replaces its whole list, so a failed read shows an error
+   * instead of a table of rows that only look empty. `keepEdits` re-applies
+   * unsaved ticks on top of what was just read.
    */
-  const loadTable = useCallback(async () => {
+  const loadTable = useCallback(async (keepEdits = false) => {
     setLoadingTable(true)
+    setLoadFailed(false)
     try {
       const catalogue = await phoneModelsService.getAll({ limit: 2000 })
       const byId = new Map(catalogue.map((m) => [m.id, m]))
 
-      const ids = displayProducts.map((p) => p.id)
+      const ids = partProducts.map((p) => p.id)
       const merged: Record<string, string[]> = {}
 
       for (let i = 0; i < ids.length; i += 200) {
         const chunk = ids.slice(i, i + 200)
-        const map = await phoneModelsService.getForProducts(chunk)
+        const map = await phoneModelsService.getForProducts(chunk, { strict: true })
         for (const id of chunk) {
           const attached = map[id] || []
           merged[id] = attached.map((m) => m.id)
@@ -280,20 +284,40 @@ export default function CompatibilityImportModal({
         }
       }
 
+      if (catalogue.length === 0 && byId.size > 0) throw new Error("Could not load the phone model list")
+
+      const edited = { ...merged }
+      if (keepEdits) {
+        for (const id of Object.keys(draft)) {
+          const before = saved[id] || []
+          const now = draft[id] || []
+          if (!merged[id] || sameSet(before, now)) continue
+          const kept = merged[id].filter((modelId) => now.includes(modelId) || !before.includes(modelId))
+          const added = now.filter((modelId) => !before.includes(modelId) && !kept.includes(modelId))
+          edited[id] = [...kept, ...added]
+        }
+      }
+
       setModels(Array.from(byId.values()))
       setSaved(merged)
-      setDraft(merged)
+      setDraft(edited)
+    } catch (error) {
+      console.error("Failed to load compatible models:", error)
+      setLoadFailed(true)
     } finally {
       setLoadingTable(false)
     }
-  }, [displayProducts])
+  }, [partProducts, draft, saved])
 
   // Load once per opening (or once the product list arrives). The parent passes
   // a fresh products array on every background refresh, and reloading on that
   // would reset the table and wipe unsaved ticks while the admin is working.
-  const hasDisplays = displayProducts.length > 0
+  const hasParts = partProducts.length > 0
   useEffect(() => {
     if (!isOpen) return
+    // Nothing from the last opening may be saved if this load fails.
+    setSaved({})
+    setDraft({})
     setOpenRow(null)
     setModelSearch("")
     setShowNewModel(false)
@@ -301,25 +325,40 @@ export default function CompatibilityImportModal({
     setNewModelCode("")
     loadTable()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, hasDisplays])
+  }, [isOpen, hasParts])
+
+  /**
+   * Rows whose saved list is known. A product added while this window is open
+   * has not been read yet, and appears the next time it is opened.
+   */
+  const listedProducts = useMemo(
+    () => partProducts.filter((product) => saved[product.id] !== undefined),
+    [partProducts, saved]
+  )
+
+  /** The rows of the chosen part. */
+  const partRows = useMemo(
+    () => listedProducts.filter((product) => partFilter === "all" || product.part.key === partFilter),
+    [listedProducts, partFilter]
+  )
 
   const productBrands = useMemo(() => {
     const names = new Set<string>()
-    for (const product of displayProducts) {
+    for (const product of partRows) {
       if (product.brand) names.add(String(product.brand))
     }
     return Array.from(names).sort((a, b) => a.localeCompare(b))
-  }, [displayProducts])
+  }, [partRows])
 
   /**
    * Brands the new-model form can file a phone under: every brand the shop
-   * stocks a display for, plus every brand already present in the phone model
+   * stocks a part for, plus every brand already present in the phone model
    * catalogue. A brand typed on a product but never on a model still shows,
    * which is exactly the case that needs a new model most.
    */
   const allBrandNames = useMemo(() => {
     const byLower = new Map<string, string>()
-    for (const product of displayProducts) {
+    for (const product of partProducts) {
       const name = String(product.brand || "").trim()
       if (name && !byLower.has(name.toLowerCase())) byLower.set(name.toLowerCase(), name)
     }
@@ -328,12 +367,12 @@ export default function CompatibilityImportModal({
       if (name && !byLower.has(name.toLowerCase())) byLower.set(name.toLowerCase(), name)
     }
     return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b))
-  }, [displayProducts, models])
+  }, [partProducts, models])
 
   const visibleProducts = useMemo(() => {
     const term = productSearch.trim().toLowerCase()
 
-    return displayProducts.filter((product) => {
+    return partRows.filter((product) => {
       if (brandFilter && String(product.brand || "") !== brandFilter) return false
       if (!term) return true
 
@@ -343,7 +382,7 @@ export default function CompatibilityImportModal({
         String(product.brand || "").toLowerCase().includes(term)
       )
     })
-  }, [displayProducts, productSearch, brandFilter])
+  }, [partRows, productSearch, brandFilter])
 
   const changedIds = useMemo(
     () => Object.keys(draft).filter((id) => !sameSet(draft[id] || [], saved[id] || [])),
@@ -516,6 +555,8 @@ export default function CompatibilityImportModal({
           `${data.summary?.compatibility_rows || 0} compatibility links saved across ${data.summary?.linked || 0} product(s)`
         )
         onImported?.()
+        // The manual table must not save its older lists over what was imported.
+        loadTable(true)
       }
     } catch (error: any) {
       toast.error(error?.message || "Import failed")
@@ -525,6 +566,7 @@ export default function CompatibilityImportModal({
   }
 
   const busy = running || saving || creatingModel
+  const shownPart = COMPATIBLE_PARTS.find((part) => part.key === partFilter)
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50">
@@ -580,15 +622,40 @@ export default function CompatibilityImportModal({
         )}
 
         {/* ---------------------------------------------------------------- */}
-        {/* Manual: display on the left, the phones it fits on the right      */}
+        {/* Manual: part on the left, the phones it fits on the right         */}
         {/* ---------------------------------------------------------------- */}
         {tab === "manual" && (
           <div className="flex-1 min-h-0 flex flex-col p-5 pt-4 gap-3">
             <p className="text-sm text-muted-foreground">
-              Pick a display on the left, then tick every phone it fits on the right. One display
-              can carry as many phones as you like - it stays <strong>one product with one stock
-              count</strong>. Only displays and phone models are listed here.
+              Pick a part on the left, then tick every phone it fits on the right. One part can carry
+              as many phones as you like - it stays <strong>one product with one stock count</strong>.
             </p>
+
+            <div className="flex flex-wrap gap-2" role="group" aria-label="Show one kind of part">
+              {[{ key: "all" as const, plural: "All parts" }, ...COMPATIBLE_PARTS].map((part) => {
+                const count =
+                  part.key === "all"
+                    ? listedProducts.length
+                    : listedProducts.filter((product) => product.part.key === part.key).length
+                return (
+                  <Button
+                    key={part.key}
+                    type="button"
+                    size="sm"
+                    variant={partFilter === part.key ? "default" : "outline"}
+                    aria-pressed={partFilter === part.key}
+                    onClick={() => {
+                      setPartFilter(part.key)
+                      setBrandFilter("")
+                      setOpenRow(null)
+                    }}
+                    disabled={busy}
+                  >
+                    {part.plural} ({count})
+                  </Button>
+                )
+              })}
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
               <div className="relative">
@@ -597,7 +664,7 @@ export default function CompatibilityImportModal({
                   type="text"
                   value={productSearch}
                   onChange={(e) => setProductSearch(e.target.value)}
-                  placeholder="Search a display by name, SKU or brand..."
+                  placeholder="Search a part by name, SKU or brand..."
                   className="pl-9"
                   disabled={busy}
                 />
@@ -607,7 +674,7 @@ export default function CompatibilityImportModal({
                 onChange={(e) => setBrandFilter(e.target.value)}
                 className="px-3 py-2 border border-border rounded-lg bg-background text-sm"
                 disabled={busy}
-                aria-label="Filter displays by brand"
+                aria-label="Filter parts by brand"
               >
                 <option value="">All brands</option>
                 {productBrands.map((name) => (
@@ -624,16 +691,26 @@ export default function CompatibilityImportModal({
                   <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                   Loading products and phone models...
                 </div>
+              ) : loadFailed ? (
+                <div className="p-8 text-center text-sm text-muted-foreground space-y-3">
+                  <p>Could not load the saved phone models. Nothing has been changed.</p>
+                  <Button type="button" size="sm" variant="outline" onClick={() => loadTable()}>
+                    Try again
+                  </Button>
+                </div>
               ) : visibleProducts.length === 0 ? (
                 <div className="p-8 text-center text-sm text-muted-foreground">
-                  {displayProducts.length === 0 ? "No displays found in the catalogue." : "No display matches this search."}
+                  {partRows.length > 0
+                    ? "Nothing matches this search."
+                    : `No ${shownPart?.plural || "parts"} in the catalogue yet. ` +
+                      `Add one with Add Product${shownPart ? ` in the ${shownPart.label} category` : ""}.`}
                 </div>
               ) : (
                 <table className="w-full text-sm">
                   <thead className="bg-muted sticky top-0 z-10">
                     <tr>
                       <th className="text-left p-2 w-10">#</th>
-                      <th className="text-left p-2 w-[38%]">Display</th>
+                      <th className="text-left p-2 w-[38%]">{shownPart?.label || "Part"}</th>
                       <th className="text-left p-2">Compatible phone models</th>
                     </tr>
                   </thead>
@@ -653,7 +730,7 @@ export default function CompatibilityImportModal({
                           <td className="p-2">
                             <span className="block font-medium">{product.name}</span>
                             <span className="block text-xs text-muted-foreground">
-                              {[product.sku, product.brand, product.category]
+                              {[product.sku, product.brand, product.part.label]
                                 .filter(Boolean)
                                 .join(" · ")}
                             </span>
@@ -756,7 +833,7 @@ export default function CompatibilityImportModal({
                                     <p className="text-[11px] text-muted-foreground mb-2">
                                       Not in the list? Add the phone here - it is saved to the phone
                                       model catalogue (so the product form&apos;s <strong>Model</strong>{" "}
-                                      dropdown offers it too) and ticked on this display right away.
+                                      dropdown offers it too) and ticked on this part right away.
                                     </p>
                                     <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr_1fr_auto] gap-2">
                                       <select
@@ -1001,7 +1078,7 @@ export default function CompatibilityImportModal({
             {tab === "manual"
               ? changedIds.length > 0
                 ? `${changedIds.length} product(s) changed - not saved yet`
-                : `${visibleProducts.length} display(s) shown`
+                : `${visibleProducts.length} product(s) shown`
               : "Rows match existing products only"}
           </span>
 

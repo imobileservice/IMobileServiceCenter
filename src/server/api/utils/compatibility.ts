@@ -1,4 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js'
+import { chunkIds, selectInChunks } from './chunked-select'
 
 /**
  * Helpers shared by the admin and storefront compatibility endpoints.
@@ -41,8 +42,20 @@ export function isMissingRelation(error: any): boolean {
  * The phone is "Samsung M02" either way. The grade already lives on the
  * product as specs.quality, so stripping it from the MODEL name loses nothing
  * and stops one phone splitting into "M02", "M02 W/F" and "M02 Incell".
+ *
+ * The other parts matched to phones (battery, ribbon, charging PCB) are named
+ * the same way, so their part words go too: "A50 Battery" is the phone "A50".
  */
 const QUALITY_TOKENS = [
+  'charging pcb',
+  'charging board',
+  'on off ribbon',
+  'on/off ribbon',
+  'on-off ribbon',
+  'power ribbon',
+  'ribbon',
+  'pcb',
+  'battery',
   'with frame',
   'w/frame',
   'w/f',
@@ -98,6 +111,41 @@ export function normalizeModelName(raw: string): string {
     .trim()
 
   return out || original
+}
+
+/**
+ * How a product's own name says it fits a phone, when no link says so.
+ *
+ *   'name'          "Samsung A50 Charging PCB" for a Samsung A50
+ *   'part_of_name'  "Realme C11/C12/C15 Charging PCB" for a Realme C12
+ *
+ * A part_of_name match is a guess ("Note 11 (4G) / 11S" is not a Redmi 11S), so
+ * callers may offer it but must never act on it unasked.
+ */
+export function matchOwnModel(
+  product: { brand?: string | null; specs?: any },
+  phone: { brand: string; name: string }
+): 'name' | 'part_of_name' | null {
+  const tidy = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
+  const brand = String(product.brand || '').trim()
+  if (!brand || tidy(brand) !== tidy(phone.brand)) return null
+
+  let specs = product.specs
+  if (typeof specs === 'string') {
+    try {
+      specs = JSON.parse(specs)
+    } catch {
+      return null
+    }
+  }
+
+  const own = normalizeModelName(stripBrandPrefix(String(specs?.model || ''), brand))
+  const wanted = tidy(phone.name)
+  if (!own || !wanted) return null
+  if (tidy(own) === wanted) return 'name'
+
+  const parts = own.split(/[/,|&]/).map((part) => tidy(stripBrandPrefix(part, brand)))
+  return parts.includes(wanted) ? 'part_of_name' : null
 }
 
 /**
@@ -266,10 +314,14 @@ export async function findCompatibleProductIds(
   if (!phoneModelIds.length) return []
 
   try {
-    const { data, error } = await supabase
-      .from('product_compatibility')
-      .select('product_id')
-      .in('phone_model_id', phoneModelIds)
+    const { data, error } = await selectInChunks(phoneModelIds, (chunk) =>
+      supabase
+        .from('product_compatibility')
+        .select('product_id, phone_model_id')
+        .in('phone_model_id', chunk)
+        .order('product_id')
+        .order('phone_model_id')
+    )
 
     if (error) {
       if (!isMissingRelation(error)) {
@@ -278,7 +330,7 @@ export async function findCompatibleProductIds(
       return []
     }
 
-    return Array.from(new Set((data || []).map((r: any) => r.product_id)))
+    return Array.from(new Set(data.map((r: any) => r.product_id)))
   } catch (e: any) {
     console.warn('[Compatibility] Product lookup threw:', e?.message)
     return []
@@ -288,28 +340,37 @@ export async function findCompatibleProductIds(
 /**
  * Compatible models for a set of products, keyed by product id.
  * Returns an empty map (never throws) when the tables are missing.
+ *
+ * Pass `strict` where the result will be edited and saved back: a failed read
+ * must then be an error, because an empty list saved over it erases the links.
  */
 export async function loadCompatibilityMap(
   supabase: SupabaseClient,
-  productIds: string[]
+  productIds: string[],
+  options: { strict?: boolean } = {}
 ): Promise<Map<string, ReturnType<typeof shapeModel>[]>> {
   const map = new Map<string, ReturnType<typeof shapeModel>[]>()
   if (!productIds.length) return map
 
   try {
-    const { data, error } = await supabase
-      .from('product_compatibility')
-      .select(`product_id, phone_models:phone_model_id (${MODEL_SELECT})`)
-      .in('product_id', productIds)
+    const { data, error } = await selectInChunks(productIds, (chunk) =>
+      supabase
+        .from('product_compatibility')
+        .select(`product_id, phone_models:phone_model_id (${MODEL_SELECT})`)
+        .in('product_id', chunk)
+        .order('product_id')
+        .order('phone_model_id')
+    )
 
     if (error) {
       if (!isMissingRelation(error)) {
         console.warn('[Compatibility] Map load failed:', error.message)
+        if (options.strict) throw new Error('Could not load the compatible phone models. Please try again.')
       }
       return map
     }
 
-    for (const row of data || []) {
+    for (const row of data) {
       const raw = Array.isArray((row as any).phone_models)
         ? (row as any).phone_models[0]
         : (row as any).phone_models
@@ -328,6 +389,7 @@ export async function loadCompatibilityMap(
     return map
   } catch (e: any) {
     console.warn('[Compatibility] Map load threw:', e?.message)
+    if (options.strict) throw e
     return map
   }
 }
@@ -364,10 +426,9 @@ export async function setProductCompatibility(
   // foreign key and takes the whole save with it.
   let requested = wanted
   if (wanted.length > 0) {
-    const { data: liveRows, error: liveError } = await supabase
-      .from('phone_models')
-      .select('id')
-      .in('id', wanted)
+    const { data: liveRows, error: liveError } = await selectInChunks(wanted, (chunk) =>
+      supabase.from('phone_models').select('id').in('id', chunk).order('id')
+    )
 
     if (liveError) {
       if (isMissingRelation(liveError)) {
@@ -404,14 +465,16 @@ export async function setProductCompatibility(
     if (error) return { ok: false, error: error.message, added: 0, removed: 0 }
   }
 
-  if (toRemove.length > 0) {
+  let removed = 0
+  for (const chunk of chunkIds(toRemove)) {
     const { error } = await supabase
       .from('product_compatibility')
       .delete()
       .eq('product_id', productId)
-      .in('phone_model_id', toRemove)
+      .in('phone_model_id', chunk)
 
-    if (error) return { ok: false, error: error.message, added: toAdd.length, removed: 0 }
+    if (error) return { ok: false, error: error.message, added: toAdd.length, removed }
+    removed += chunk.length
   }
 
   return { ok: true, added: toAdd.length, removed: toRemove.length }

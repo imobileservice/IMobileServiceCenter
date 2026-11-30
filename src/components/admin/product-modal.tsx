@@ -88,6 +88,13 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
   // to the products row - so it can never duplicate the product or its stock.
   const [compatibleModels, setCompatibleModels] = useState<PhoneModel[]>([])
   /**
+   * Whether `compatibleModels` is what the product really has. Saving replaces
+   * the whole list, so it is only sent once the saved one has been read.
+   */
+  const [modelsStatus, setModelsStatus] = useState<"ready" | "loading" | "failed">("ready")
+  /** The product whose models are wanted, so a late answer for another is ignored. */
+  const modelsFor = useRef<string | null>(null)
+  /**
    * The product whose stock this one shares: "Narzo 20 Display" is the same
    * part as "Oppo A17K Display", so both show and sell from one count.
    */
@@ -127,6 +134,19 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
       color: [] as Array<{ value: string; hex?: string; image?: string; stock?: number }>,
     },
   })
+  /** The form as it is now, for answers that arrive after the admin typed more. */
+  const latestForm = useRef(formData)
+  latestForm.current = formData
+
+  const loadSavedModels = (productId: string) => {
+    modelsFor.current = productId
+    setModelsStatus("loading")
+    phoneModelsService.getForProduct(productId).then((models) => {
+      if (modelsFor.current !== productId) return
+      if (models) setCompatibleModels(models)
+      setModelsStatus(models ? "ready" : "failed")
+    })
+  }
 
   // Determine if the current category should use the Brand -> Model selection flow
   const isModelRequired = useMemo(() => {
@@ -266,17 +286,23 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
     setLoading(false)
     setFetching(false)
 
+    // Another product opened (or the dialog closed) while this one was loading.
+    let cancelled = false
+    modelsFor.current = null
+
     if (editingProductId) {
       const fetchProduct = async () => {
         try {
           setFetching(true)
           setCompatibleModels([])
+          setModelsStatus("loading")
 
           const product = await withTimeout(
             productsService.getById(editingProductId),
             12000,
             'product load'
           )
+          if (cancelled) return
 
           if (!product) {
             // Nothing came back in time - show the form rather than a dialog
@@ -408,6 +434,7 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
             } catch (err) {
               console.error('Failed to fetch shared stock link:', err)
             }
+            if (cancelled) return
             savedStockSourceId.current = sharedWith?.id ?? null
             stockSourceTouched.current = false
             setStockSource(sharedWith)
@@ -442,24 +469,23 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
             // Existing compatible models so the admin can add/remove later.
             // Deliberately NOT awaited: the form is usable without it, so a
             // slow compatibility call must never hold the whole dialog shut.
-            phoneModelsService
-              .getForProduct(editingProductId)
-              .then((models) => setCompatibleModels(models))
-              .catch((err) => console.error('Failed to load compatible models:', err))
+            loadSavedModels(editingProductId)
 
             // Shop stock quantities are now fetched above before setFormData
           }
         } catch (error) {
+          if (cancelled) return
           console.error('Failed to fetch product:', error)
           toast.error('Failed to load product details')
         } finally {
-          setFetching(false)
+          if (!cancelled) setFetching(false)
         }
       }
       fetchProduct()
     } else {
       // Reset form for new product
       setCompatibleModels([])
+      setModelsStatus("ready")
       setStockSource(null)
       setStockOptions([])
       savedStockSourceId.current = null
@@ -495,6 +521,11 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
       })
       setSearchQuery("")
     }
+
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingProductId, isOpen])
 
   // Products of the same category that fit the ticked phones are offered as
@@ -505,17 +536,36 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
     let active = true
     const categoryId = categories.find((c) => c.slug === formData.category)?.id
 
+    // A phone's battery, ribbon, PCB and display all fit it but are not the same
+    // part, so a choice made under another category does not carry over.
+    const strayChoice = Boolean(
+      stockSource && stockSource.id !== savedStockSourceId.current && stockSource.category_id !== categoryId
+    )
+    if (strayChoice) {
+      stockSourceTouched.current = false
+      setStockSource(null)
+    }
+
+    if (!categoryId) {
+      setStockOptions([])
+      return
+    }
+
+    const rank = { linked: 0, name: 1, part_of_name: 2 }
     phoneModelsService.getProductsForModels(compatibleModels.map((m) => m.id)).then((products) => {
       if (!active) return
       const options = products
-        .filter((p) => p.id !== editingProductId && (!categoryId || p.category_id === categoryId))
-        .sort((a, b) => b.stock - a.stock)
+        .filter((p) => p.id !== editingProductId && p.category_id === categoryId)
+        .sort((a, b) => rank[a.match || "linked"] - rank[b.match || "linked"] || b.stock - a.stock)
       setStockOptions(options)
 
       if (!editingProductId && !stockSourceTouched.current) {
-        const ownStockTyped = [formData.qty_meegoda, formData.qty_padukka, formData.qty_padukka_new]
+        const form = latestForm.current
+        const ownStockTyped = [form.qty_meegoda, form.qty_padukka, form.qty_padukka_new]
           .some((q) => Number(q) > 0)
-        setStockSource(!ownStockTyped && options[0]?.stock > 0 ? options[0] : null)
+        // A product that only lists this phone among others is offered, never assumed.
+        const best = options[0]?.match === "part_of_name" ? undefined : options[0]
+        setStockSource(!ownStockTyped && best && best.stock > 0 ? best : null)
       }
     })
 
@@ -1032,9 +1082,13 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
         condition: formData.condition,
         specs: Object.keys(specsToSave).length > 0 ? specsToSave : null,
         is_featured: formData.is_featured,
-        // Relationship rows, saved by the API into product_compatibility.
-        // One product, many models - stock stays a single value.
-        compatible_model_ids: compatibleModels.map((m) => m.id),
+      }
+
+      // Relationship rows, saved by the API into product_compatibility. One
+      // product, many models - stock stays a single value. Left out when the
+      // saved list could not be read, which keeps the existing links.
+      if (modelsStatus === "ready") {
+        productData.compatible_model_ids = compatibleModels.map((m) => m.id)
       }
 
       if (stockSourceChanged) productData.stock_source_id = stockSourceId
@@ -1411,14 +1465,30 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
 
               {/* One product -> many phone models. Applies to any spare part
                   (display, battery, charging port, camera...), not just displays. */}
-              <div className="pt-4 border-t border-border">
+              <div className="pt-4 border-t border-border space-y-3">
+                {modelsStatus === "loading" && (
+                  <p className="text-xs text-muted-foreground">Loading this product's compatible models...</p>
+                )}
+                {modelsStatus === "failed" && editingProductId && (
+                  <p className="text-xs p-3 rounded-lg bg-destructive/10 text-destructive">
+                    Could not load this product's compatible models. You can still save the product; its
+                    existing models stay as they are.{" "}
+                    <button
+                      type="button"
+                      className="font-semibold underline"
+                      onClick={() => loadSavedModels(editingProductId)}
+                    >
+                      Try again
+                    </button>
+                  </p>
+                )}
                 <CompatibleModelsPicker
                   value={compatibleModels}
                   onChange={setCompatibleModels}
                   brand={formData.brand}
                   brandModelSuggestions={availableModels}
                   onModelsCreated={mergeDiscoveredModels}
-                  disabled={loading}
+                  disabled={loading || modelsStatus !== "ready"}
                 />
               </div>
 

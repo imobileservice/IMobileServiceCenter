@@ -89,6 +89,49 @@ async function resolveCategory(supabase: SupabaseClient, payload: any): Promise<
   return { ok: true }
 }
 
+/**
+ * Shared stock is one physical part under two names, so both products must be
+ * the same kind of part: a battery never shares a display's count, even though
+ * both fit the same phone.
+ */
+async function checkStockSource(
+  supabase: SupabaseClient,
+  payload: any,
+  productId?: string
+): Promise<WriteResult<null>> {
+  if (!payload.stock_source_id) return { ok: true }
+
+  const { data: source, error } = await supabase
+    .from('products')
+    .select('id, name, category_id')
+    .eq('id', payload.stock_source_id)
+    .maybeSingle()
+
+  if (error) return { ok: false, status: 500, error: 'Could not check the product to share stock with. Please try again.' }
+  if (!source) return { ok: false, status: 400, error: 'The product to share stock with no longer exists.' }
+
+  let categoryId = payload.category_id
+  if (!categoryId && productId) {
+    const { data: current, error: currentError } = await supabase
+      .from('products')
+      .select('category_id')
+      .eq('id', productId)
+      .maybeSingle()
+    if (currentError) return { ok: false, status: 500, error: 'Could not check this product. Please try again.' }
+    categoryId = current?.category_id
+  }
+
+  if (categoryId && source.category_id && categoryId !== source.category_id) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Stock can only be shared within one category, and ${source.name} is in a different one.`,
+    }
+  }
+
+  return { ok: true }
+}
+
 /** Sequential 6-digit barcode: 000001, 000002, ... */
 async function nextBarcode(supabase: SupabaseClient): Promise<string> {
   const { data: rows } = await supabase
@@ -168,6 +211,9 @@ export async function createProductRecord(
 
   const category = await resolveCategory(supabase, productData)
   if (!category.ok) return category
+
+  const stockSource = await checkStockSource(supabase, productData)
+  if (!stockSource.ok) return stockSource
 
   if (!productData.barcode) {
     productData.barcode = await nextBarcode(supabase)
@@ -261,6 +307,9 @@ export async function updateProductRecord(
 
   const category = await resolveCategory(supabase, updateData)
   if (!category.ok) return category
+
+  const stockSource = await checkStockSource(supabase, updateData, id)
+  if (!stockSource.ok) return stockSource
 
   let { data, error } = await supabase
     .from('products')

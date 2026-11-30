@@ -21,6 +21,12 @@ const cases: Array<[string, string, string]> = [
   ['samsung A32 W/F', 'Samsung', 'A32'],
   ['Redmi 13C', 'Redmi', '13C'],
   ['x5plus W/F', 'Honor', 'x5plus'],
+  ['A50 Battery', 'Samsung', 'A50'],
+  ['A50S Charging PCB', 'Samsung', 'A50S'],
+  ['Redmi 13C On Off Ribbon', 'Redmi', '13C'],
+  ['Y9 Prime (2019) On/Off Ribbon', 'Huawei', 'Y9 Prime (2019)'],
+  ['C21Y / C25Y', 'Realme', 'C21Y / C25Y'],
+  ['Note 10-4G/Note 10S', 'Redmi', 'Note 10-4G/Note 10S'],
 
   // Must NOT be touched
   ['Redmi Note 8', 'Xiaomi', 'Redmi Note 8'],

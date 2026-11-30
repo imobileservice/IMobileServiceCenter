@@ -48,6 +48,8 @@ export interface StockedProduct {
   id: string
   name: string
   category_id: string | null
+  /** Ticked for the phone, named after it, or only listing it among others. */
+  match?: 'linked' | 'name' | 'part_of_name'
   stock: number
   qty_meegoda: number
   qty_padukka: number
@@ -162,35 +164,48 @@ export const phoneModelsService = {
 
   // --- Admin: per-product compatibility ------------------------------------
 
-  async getForProduct(productId: string): Promise<PhoneModel[]> {
+  /**
+   * One product's models, or null when they could not be read. The caller saves
+   * this list back, so "could not read" must never look like "fits no phone".
+   */
+  async getForProduct(productId: string): Promise<PhoneModel[] | null> {
     const data = await getJson(`/api/admin/products/${productId}/compatibility`)
-    return Array.isArray(data?.models) ? data.models : []
+    return Array.isArray(data?.models) ? data.models : null
   },
 
   /** Products already compatible with any of these phones, with their stock. */
   async getProductsForModels(phoneModelIds: string[]): Promise<StockedProduct[]> {
     if (phoneModelIds.length === 0) return []
-    const data = await getJson(`/api/admin/phone-models/products?ids=${encodeURIComponent(phoneModelIds.join(','))}`)
+    // The API reads 100 phones at most; more would only overflow the URL.
+    const ids = phoneModelIds.slice(0, 100).join(',')
+    const data = await getJson(`/api/admin/phone-models/products?ids=${encodeURIComponent(ids)}`)
     return Array.isArray(data?.products) ? data.products : []
   },
 
-  /** Compatible models for many products at once, keyed by product id. */
-  async getForProducts(productIds: string[]): Promise<Record<string, PhoneModel[]>> {
+  /**
+   * Compatible models for many products at once, keyed by product id. Returns
+   * {} on failure unless `strict`, which throws so the list is not edited blind.
+   */
+  async getForProducts(
+    productIds: string[],
+    options: { strict?: boolean } = {}
+  ): Promise<Record<string, PhoneModel[]>> {
     if (productIds.length === 0) return {}
 
     try {
       const response = await fetch(getApiUrl('/api/admin/products/compatibility/bulk'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-      signal: timeoutSignal(),
+        signal: timeoutSignal(),
         body: JSON.stringify({ product_ids: productIds }),
       })
 
-      if (!response.ok) return {}
-
-      const data = await response.json()
-      return data?.compatibility && typeof data.compatibility === 'object' ? data.compatibility : {}
+      const data = response.ok ? await response.json() : null
+      if (data?.compatibility && typeof data.compatibility === 'object') return data.compatibility
+      if (options.strict) throw new Error('Could not load the compatible phone models')
+      return {}
     } catch (error) {
+      if (options.strict) throw error
       console.warn('[phoneModelsService] Bulk compatibility lookup failed:', error)
       return {}
     }
