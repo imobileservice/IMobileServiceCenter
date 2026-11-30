@@ -200,7 +200,7 @@ const ASSISTANT_SHARED_ROUTES: SharedRoute[] = [
   { method: 'GET', pattern: /^\/categories$/, permission: 'products.create' },
   { method: 'GET', pattern: /^\/brands$/, permission: 'products.create' },
   { method: 'GET', pattern: /^\/brands\/[^/]+\/models$/, permission: 'products.create' },
-  { method: 'GET', pattern: /^\/phone-models$/, permission: 'products.create' },
+  { method: 'GET', pattern: /^\/phone-models(\/categories)?$/, permission: 'products.create' },
   { method: 'POST', pattern: /^\/product-search$/, permission: 'products.create' },
 
   // Compatible models of existing products - read-only; the label printer uses it

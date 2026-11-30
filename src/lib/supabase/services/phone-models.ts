@@ -43,6 +43,14 @@ export interface PhoneModel {
   label: string
 }
 
+/** The phone models used by one product category. */
+export interface CategoryScope {
+  slug: string
+  model_ids: string[]
+  /** Phones its products are named after that are not in the model list yet. */
+  own_models: Array<{ brand: string; name: string }>
+}
+
 /** A product that fits a phone, with its shop stock - a candidate to share stock with. */
 export interface StockedProduct {
   id: string
@@ -90,6 +98,12 @@ export const phoneModelsService = {
     const query = params.toString()
     const data = await getJson(`/api/admin/phone-models${query ? `?${query}` : ''}`)
     return Array.isArray(data?.models) ? data.models : []
+  },
+
+  /** Which models belong to which category, or null when that cannot be read. */
+  async getCategoryScopes(): Promise<CategoryScope[] | null> {
+    const data = await getJson('/api/admin/phone-models/categories')
+    return Array.isArray(data?.categories) ? data.categories : null
   },
 
   async create(input: {

@@ -1,7 +1,7 @@
 import { Request, Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
 import { asyncHandler } from '../utils/async-handler'
-import { selectInChunks } from '../utils/chunked-select'
+import { selectAll, selectInChunks } from '../utils/chunked-select'
 import {
   addModelsToBrandCatalogue,
   COMPAT_TABLE_MISSING,
@@ -10,6 +10,7 @@ import {
   loadCompatibilityMap,
   matchOwnModel,
   normalizeModelName,
+  ownModelOf,
   setProductCompatibility,
   shapeModel,
   stripBrandPrefix,
@@ -100,11 +101,8 @@ export const getPhoneModelsHandler = asyncHandler(async (req: Request, res: Resp
   const brandName = String(req.query.brand || '').trim()
   const limit = Math.min(Number(req.query.limit) || 500, 2000)
 
-  let query = supabase.from('phone_models').select(MODEL_SELECT).limit(limit)
-
-  if (brandId) {
-    query = query.eq('brand_id', brandId)
-  } else if (brandName) {
+  let wantedBrandId = brandId
+  if (!wantedBrandId && brandName) {
     const { data: brand } = await supabase
       .from('brands')
       .select('id')
@@ -112,17 +110,17 @@ export const getPhoneModelsHandler = asyncHandler(async (req: Request, res: Resp
       .maybeSingle()
 
     if (!brand) return res.json({ models: [] })
-    query = query.eq('brand_id', brand.id)
+    wantedBrandId = brand.id
   }
 
-  if (search) {
-    const escaped = search.replace(/[%,()]/g, ' ').trim()
-    if (escaped) {
-      query = query.or(`name.ilike.%${escaped}%,model_code.ilike.%${escaped}%`)
-    }
-  }
+  const escaped = search.replace(/[%,()]/g, ' ').trim()
 
-  const { data, error } = await query.order('name', { ascending: true })
+  const { data, error } = await selectAll(() => {
+    let query = supabase.from('phone_models').select(MODEL_SELECT)
+    if (wantedBrandId) query = query.eq('brand_id', wantedBrandId)
+    if (escaped) query = query.or(`name.ilike.%${escaped}%,model_code.ilike.%${escaped}%`)
+    return query.order('name', { ascending: true }).order('id')
+  })
 
   if (error) {
     if (isMissingRelation(error)) {
@@ -131,7 +129,7 @@ export const getPhoneModelsHandler = asyncHandler(async (req: Request, res: Resp
     return res.status(500).json({ error: error.message, models: [] })
   }
 
-  return res.json({ models: (data || []).map(shapeModel) })
+  return res.json({ models: data.slice(0, limit).map(shapeModel) })
 })
 
 // POST /api/admin/phone-models  { brand | brand_id, name, model_code?, aliases? }
@@ -348,6 +346,88 @@ export const bulkProductCompatibilityHandler = asyncHandler(async (req: Request,
   }
 
   return res.json({ compatibility })
+})
+
+/**
+ * GET /api/admin/phone-models/categories
+ *
+ * Which phone models belong to which product category, so the Charging PCB form
+ * lists PCB models and not every phone the shop has a display for.
+ *
+ * A model belongs to a category when a product in it is ticked for that phone,
+ * or is itself named after it. A product whose own phone is not in the phone
+ * model list yet comes back in `own_models`, ready to be added when ticked.
+ */
+export const phoneModelCategoriesHandler = asyncHandler(async (_req: Request, res: Response) => {
+  const supabase = getSupabaseAdmin()
+
+  const [categories, products, links, models] = await Promise.all([
+    selectAll(() => supabase.from('categories').select('id, slug').order('id')),
+    selectAll(() => supabase.from('products').select('id, brand, specs, category_id').order('id')),
+    selectAll(() =>
+      supabase
+        .from('product_compatibility')
+        .select('product_id, phone_model_id')
+        .order('product_id')
+        .order('phone_model_id')
+    ),
+    selectAll(() => supabase.from('phone_models').select('id, name, brands:brand_id (name)').order('id')),
+  ])
+
+  const error = categories.error || products.error || links.error || models.error
+  if (error) {
+    if (isMissingRelation(error)) {
+      return res.status(404).json({ error: COMPAT_TABLE_MISSING, code: 'TABLE_NOT_FOUND' })
+    }
+    return res.status(500).json({ error: error.message })
+  }
+
+  const keyOf = (brand: string, name: string) => `${brand} ${name}`.toLowerCase().replace(/\s+/g, ' ').trim()
+
+  const modelByKey = new Map<string, string>()
+  for (const model of models.data) {
+    const brand = Array.isArray(model.brands) ? model.brands[0] : model.brands
+    modelByKey.set(keyOf(String(brand?.name || ''), String(model.name || '')), model.id)
+  }
+
+  const linksByProduct = new Map<string, string[]>()
+  for (const link of links.data) {
+    linksByProduct.set(link.product_id, [...(linksByProduct.get(link.product_id) || []), link.phone_model_id])
+  }
+
+  const scopes = new Map(
+    categories.data.map((category: any) => [
+      category.id,
+      { slug: String(category.slug), ids: new Set<string>(), own: new Map<string, { brand: string; name: string }>() },
+    ])
+  )
+
+  for (const product of products.data) {
+    const scope = scopes.get(product.category_id)
+    if (!scope) continue
+
+    for (const id of linksByProduct.get(product.id) || []) scope.ids.add(id)
+
+    const own = ownModelOf(product)
+    if (!own) continue
+    const existing = modelByKey.get(keyOf(own.brand, own.name))
+    if (existing) scope.ids.add(existing)
+    else scope.own.set(keyOf(own.brand, own.name), own)
+  }
+
+  // A model no product uses yet was added while filling in displays, the only
+  // part this list existed for at first. Showing it there keeps it reachable.
+  const used = new Set(Array.from(scopes.values()).flatMap((scope) => Array.from(scope.ids)))
+  const displays = Array.from(scopes.values()).find((scope) => /display/i.test(scope.slug))
+  for (const model of models.data) if (displays && !used.has(model.id)) displays.ids.add(model.id)
+
+  return res.json({
+    categories: Array.from(scopes.values()).map((scope) => ({
+      slug: scope.slug,
+      model_ids: Array.from(scope.ids),
+      own_models: Array.from(scope.own.values()),
+    })),
+  })
 })
 
 /**

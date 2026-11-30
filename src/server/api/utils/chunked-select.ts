@@ -15,32 +15,32 @@ export function chunkIds<T>(ids: T[], size = ID_CHUNK): T[][] {
 }
 
 /**
- * Every row `build` selects for `ids`, read in small id chunks and full pages.
+ * Every row of a query, however many pages that takes.
  *
  * `build` must give its query a stable order, so no row falls between two pages.
  * Stops at the first error and returns it, like a normal Supabase call.
  */
+export async function selectAll<Row = any>(build: () => any): Promise<{ data: Row[]; error: any }> {
+  const rows: Row[] = []
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { data, error } = await build().range(offset, offset + PAGE_SIZE - 1)
+    if (error) return { data: [], error }
+    rows.push(...((data || []) as Row[]))
+    if (!data || data.length < PAGE_SIZE) return { data: rows, error: null }
+  }
+}
+
+/** Every row `build` selects for `ids`, read in small id chunks and full pages. */
 export async function selectInChunks<Row = any>(
   ids: string[],
   build: (chunk: string[]) => any
 ): Promise<{ data: Row[]; error: any }> {
   const unique = Array.from(new Set(ids.filter(Boolean)))
-
-  const results = await Promise.all(
-    chunkIds(unique).map(async (chunk) => {
-      const rows: Row[] = []
-      for (let offset = 0; ; offset += PAGE_SIZE) {
-        const { data, error } = await build(chunk).range(offset, offset + PAGE_SIZE - 1)
-        if (error) return { rows, error }
-        rows.push(...((data || []) as Row[]))
-        if (!data || data.length < PAGE_SIZE) return { rows, error: null }
-      }
-    })
-  )
+  const results = await Promise.all(chunkIds(unique).map((chunk) => selectAll<Row>(() => build(chunk))))
 
   const failed = results.find((result) => result.error)
   if (failed) return { data: [], error: failed.error }
-  return { data: results.flatMap((result) => result.rows), error: null }
+  return { data: results.flatMap((result) => result.data), error: null }
 }
 
 /** Two product reads as one list without repeats, newest first. */

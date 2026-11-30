@@ -759,6 +759,7 @@ export default function ProductsPage() {
           id: p.id,
           name: p.name,
           category: p.category,
+          categoryName: (p as any).categories?.name ?? null,
           brand: p.brand,
           sku: (p as any).sku ?? null,
         }))}

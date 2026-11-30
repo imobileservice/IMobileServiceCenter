@@ -578,6 +578,10 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
     const { name, value } = e.target
 
+    // Each category has its own models, so a new product starts over with the
+    // ticks. An existing product keeps what it was saved with.
+    if (name === "category" && !editingProductId) setCompatibleModels([])
+
     setFormData((prev) => {
       const newData = { ...prev, [name]: value }
 
@@ -1202,6 +1206,14 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
     }
   }
 
+  // The phone a new product is for, so the first product of a category has a
+  // model to tick. Display names carry grades ("A05 W/F"), which are not phones.
+  const newProductModel = /display/i.test(formData.category)
+    ? undefined
+    : formData.specs.model === "Custom"
+      ? formData.specs.custom_model
+      : formData.specs.model
+
   // A link made in this session shows the other product's stock read-only; an
   // existing link edits the shared count like any other product's stock.
   const stockLocked = Boolean(stockSource) && (stockSource?.id ?? null) !== savedStockSourceId.current
@@ -1485,7 +1497,11 @@ export default function ProductModal({ isOpen, onClose, editingProductId, onProd
                 <CompatibleModelsPicker
                   value={compatibleModels}
                   onChange={setCompatibleModels}
+                  category={formData.category}
+                  categoryName={categories.find((c) => c.slug === formData.category)?.name}
                   brand={formData.brand}
+                  ownModel={editingProductId ? undefined : newProductModel}
+                  brands={allBrands}
                   brandModelSuggestions={availableModels}
                   onModelsCreated={mergeDiscoveredModels}
                   disabled={loading || modelsStatus !== "ready"}

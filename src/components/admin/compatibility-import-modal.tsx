@@ -5,18 +5,25 @@ import { motion } from "framer-motion"
 import { Check, FileSpreadsheet, Loader2, Plus, Search, Table2, Upload, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { COMPATIBLE_PARTS, compatiblePartOf, type CompatiblePartKey } from "@/config/compatible-parts"
 import { getApiUrl } from "@/lib/utils/api"
-import { phoneModelsService, type PhoneModel } from "@/lib/supabase/services/phone-models"
+import {
+  modelOptions,
+  modelsForOptions,
+  optionMatches,
+  suggestedNames,
+  type ModelOption,
+} from "@/lib/phone-model-options"
+import { categoriesService, type Category } from "@/lib/supabase/services/categories"
+import { phoneModelsService, type CategoryScope, type PhoneModel } from "@/lib/supabase/services/phone-models"
 import { toast } from "sonner"
 
 /**
  * "One product -> many phone models", two ways of doing the same job:
  *
- *   Manual   a two column table - the part on the left (display, battery,
- *            on off ribbon, charging PCB), the phones it fits on the right,
- *            ticked one or more at a time. Best for a handful of products, or
- *            for fixing one afterwards.
+ *   Manual   a two column table - the product on the left, the phones it fits on
+ *            the right, ticked one or more at a time. Every category has its own
+ *            tab, and a row lists only the models of its own category. Best for
+ *            a handful of products, or for fixing one afterwards.
  *
  *   Excel    SKU | Product | Compatible Models, pasted or uploaded as .csv.
  *            Best for the first bulk load of a whole shelf.
@@ -55,7 +62,9 @@ interface ParsedRow {
 export interface CompatibilityProduct {
   id: string
   name: string
+  /** Category slug. */
   category?: string | null
+  categoryName?: string | null
   brand?: string | null
   sku?: string | null
 }
@@ -187,13 +196,18 @@ export default function CompatibilityImportModal({
   const [draft, setDraft] = useState<Record<string, string[]>>({})
   /** The saved lists could not be read, so there is nothing safe to edit. */
   const [loadFailed, setLoadFailed] = useState(false)
-  const [partFilter, setPartFilter] = useState<CompatiblePartKey | "all">("all")
+  const [categories, setCategories] = useState<Category[]>([])
+  const [scopes, setScopes] = useState<CategoryScope[]>([])
+  /** Models added in this window, per category slug, so its other rows offer them too. */
+  const [addedIds, setAddedIds] = useState<Record<string, string[]>>({})
+  /** Category slug being shown; null shows them all. */
+  const [categoryFilter, setCategoryFilter] = useState<string | null>(null)
   const [productSearch, setProductSearch] = useState("")
   const [brandFilter, setBrandFilter] = useState("")
   const [openRow, setOpenRow] = useState<string | null>(null)
   const [modelSearch, setModelSearch] = useState("")
   const [saving, setSaving] = useState(false)
-  // "The phone this part fits is not in the list yet" - typed in here rather
+  // "The phone this product fits is not in the list yet" - typed in here rather
   // than in a second screen, then ticked on the open row straight away.
   const [showNewModel, setShowNewModel] = useState(false)
   const [newModelBrand, setNewModelBrand] = useState("")
@@ -207,53 +221,42 @@ export default function CompatibilityImportModal({
     return map
   }, [models])
 
-  /**
-   * Only the parts matched to phones go in the left column. A power bank or a
-   * charging cable has no "which phone does this fit" question, and listing
-   * them buries the parts this screen exists for.
-   */
-  const partProducts = useMemo(
-    () =>
-      products.flatMap((product) => {
-        const part = compatiblePartOf(product.name, product.category)
-        return part ? [{ ...product, part }] : []
-      }),
-    [products]
-  )
-
-  /**
-   * Only phone models go in the right column.
-   *
-   * The migration seeded phone_models from every product's specs.model, so the
-   * catalogue also picked up accessory names ("Aspor A337 30000mah"). A brand
-   * that the shop stocks a part for is a phone brand; one that only ever
-   * appears on power banks is not - so its entries are hidden here rather than
-   * deleted, which keeps the data intact if it turns out to be wanted.
-   */
-  const phoneBrandNames = useMemo(() => {
-    const names = new Set<string>()
-    for (const product of partProducts) {
-      if (product.brand) names.add(String(product.brand).trim().toLowerCase())
+  /** Every category, plus any a product sits in that is hidden or missing. */
+  const categoryTabs = useMemo(() => {
+    const tabs = new Map<string, { slug: string; name: string; order: number }>()
+    for (const category of categories) {
+      tabs.set(category.slug, {
+        slug: category.slug,
+        name: category.name.trim(),
+        order: Number(category.sort_order) || 0,
+      })
     }
-    return names
-  }, [partProducts])
-
-  const phoneModels = useMemo(() => {
-    // Anything already ticked on a part stays offered, whatever its brand -
-    // hiding a model that is in use would look like data loss.
-    const inUse = new Set<string>()
-    for (const product of partProducts) {
-      for (const id of draft[product.id] || []) inUse.add(id)
+    for (const product of products) {
+      const slug = product.category || ""
+      if (tabs.has(slug)) continue
+      tabs.set(slug, { slug, name: (product.categoryName || slug || "No category").trim(), order: Infinity })
     }
+    return Array.from(tabs.values()).sort((a, b) => (a.order === b.order ? a.name.localeCompare(b.name) : a.order - b.order))
+  }, [categories, products])
 
-    return models.filter(
-      (model) =>
-        inUse.has(model.id) || phoneBrandNames.has((model.brand_name || "").trim().toLowerCase())
+  /** The models the open row may be ticked for: its own category's, and no others. */
+  const rowOptions = useMemo(() => {
+    const open = products.find((product) => product.id === openRow)
+    if (!open) return []
+
+    const slug = open.category || ""
+    const ticked = products
+      .filter((product) => (product.category || "") === slug)
+      .flatMap((product) => draft[product.id] || [])
+    return modelOptions(
+      models,
+      scopes.find((scope) => scope.slug === slug),
+      [...ticked, ...(addedIds[slug] || [])]
     )
-  }, [models, phoneBrandNames, partProducts, draft])
+  }, [products, openRow, draft, models, scopes, addedIds])
 
   /**
-   * Load the phone model catalogue and each part's current model list.
+   * Load the phone model catalogue and each product's current model list.
    * The bulk endpoint takes 500 ids at a time, so the products are chunked.
    *
    * Saving a row replaces its whole list, so a failed read shows an error
@@ -264,10 +267,16 @@ export default function CompatibilityImportModal({
     setLoadingTable(true)
     setLoadFailed(false)
     try {
-      const catalogue = await phoneModelsService.getAll({ limit: 2000 })
+      const [catalogue, categoryScopes, categoryList] = await Promise.all([
+        phoneModelsService.getAll({ limit: 2000 }),
+        phoneModelsService.getCategoryScopes(),
+        // Only the names and order of the tabs, so failing to read them is harmless.
+        categoriesService.getAll().catch(() => [] as Category[]),
+      ])
+      if (!categoryScopes) throw new Error("Could not load the models of each category")
       const byId = new Map(catalogue.map((m) => [m.id, m]))
 
-      const ids = partProducts.map((p) => p.id)
+      const ids = products.map((p) => p.id)
       const merged: Record<string, string[]> = {}
 
       for (let i = 0; i < ids.length; i += 200) {
@@ -299,6 +308,8 @@ export default function CompatibilityImportModal({
       }
 
       setModels(Array.from(byId.values()))
+      setScopes(categoryScopes)
+      setCategories(categoryList)
       setSaved(merged)
       setDraft(edited)
     } catch (error) {
@@ -307,17 +318,18 @@ export default function CompatibilityImportModal({
     } finally {
       setLoadingTable(false)
     }
-  }, [partProducts, draft, saved])
+  }, [products, draft, saved])
 
   // Load once per opening (or once the product list arrives). The parent passes
   // a fresh products array on every background refresh, and reloading on that
   // would reset the table and wipe unsaved ticks while the admin is working.
-  const hasParts = partProducts.length > 0
+  const hasProducts = products.length > 0
   useEffect(() => {
     if (!isOpen) return
     // Nothing from the last opening may be saved if this load fails.
     setSaved({})
     setDraft({})
+    setAddedIds({})
     setOpenRow(null)
     setModelSearch("")
     setShowNewModel(false)
@@ -325,40 +337,40 @@ export default function CompatibilityImportModal({
     setNewModelCode("")
     loadTable()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, hasParts])
+  }, [isOpen, hasProducts])
 
   /**
    * Rows whose saved list is known. A product added while this window is open
    * has not been read yet, and appears the next time it is opened.
    */
   const listedProducts = useMemo(
-    () => partProducts.filter((product) => saved[product.id] !== undefined),
-    [partProducts, saved]
+    () => products.filter((product) => saved[product.id] !== undefined),
+    [products, saved]
   )
 
-  /** The rows of the chosen part. */
-  const partRows = useMemo(
-    () => listedProducts.filter((product) => partFilter === "all" || product.part.key === partFilter),
-    [listedProducts, partFilter]
+  /** The rows of the chosen category. */
+  const categoryRows = useMemo(
+    () => listedProducts.filter((product) => categoryFilter === null || (product.category || "") === categoryFilter),
+    [listedProducts, categoryFilter]
   )
 
   const productBrands = useMemo(() => {
     const names = new Set<string>()
-    for (const product of partRows) {
+    for (const product of categoryRows) {
       if (product.brand) names.add(String(product.brand))
     }
     return Array.from(names).sort((a, b) => a.localeCompare(b))
-  }, [partRows])
+  }, [categoryRows])
 
   /**
    * Brands the new-model form can file a phone under: every brand the shop
-   * stocks a part for, plus every brand already present in the phone model
+   * stocks a product for, plus every brand already present in the phone model
    * catalogue. A brand typed on a product but never on a model still shows,
    * which is exactly the case that needs a new model most.
    */
   const allBrandNames = useMemo(() => {
     const byLower = new Map<string, string>()
-    for (const product of partProducts) {
+    for (const product of products) {
       const name = String(product.brand || "").trim()
       if (name && !byLower.has(name.toLowerCase())) byLower.set(name.toLowerCase(), name)
     }
@@ -367,12 +379,12 @@ export default function CompatibilityImportModal({
       if (name && !byLower.has(name.toLowerCase())) byLower.set(name.toLowerCase(), name)
     }
     return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b))
-  }, [partProducts, models])
+  }, [products, models])
 
   const visibleProducts = useMemo(() => {
     const term = productSearch.trim().toLowerCase()
 
-    return partRows.filter((product) => {
+    return categoryRows.filter((product) => {
       if (brandFilter && String(product.brand || "") !== brandFilter) return false
       if (!term) return true
 
@@ -382,47 +394,65 @@ export default function CompatibilityImportModal({
         String(product.brand || "").toLowerCase().includes(term)
       )
     })
-  }, [partRows, productSearch, brandFilter])
+  }, [categoryRows, productSearch, brandFilter])
 
   const changedIds = useMemo(
     () => Object.keys(draft).filter((id) => !sameSet(draft[id] || [], saved[id] || [])),
     [draft, saved]
   )
 
-  const visibleModels = useMemo(() => {
-    const term = modelSearch.trim().toLowerCase()
-    if (!term) return phoneModels.slice(0, 300)
+  const visibleOptions = useMemo(
+    () => rowOptions.filter((option) => optionMatches(option, modelSearch)).slice(0, 300),
+    [rowOptions, modelSearch]
+  )
 
-    return phoneModels
-      .filter(
-        (model) =>
-          model.label.toLowerCase().includes(term) ||
-          model.name.toLowerCase().includes(term) ||
-          (model.model_code || "").toLowerCase().includes(term) ||
-          model.aliases.some((alias) => alias.toLowerCase().includes(term))
-      )
-      .slice(0, 300)
-  }, [phoneModels, modelSearch])
+  const nameSuggestions = useMemo(
+    () => suggestedNames(models, rowOptions, newModelBrand),
+    [models, rowOptions, newModelBrand]
+  )
 
   if (!isOpen) return null
 
-  const toggleModelForRow = (productId: string, modelId: string) => {
-    setDraft((prev) => {
-      const current = prev[productId] || []
-      const next = current.includes(modelId)
-        ? current.filter((id) => id !== modelId)
-        : [...current, modelId]
-      return { ...prev, [productId]: next }
-    })
+  const removeModelFromRow = (productId: string, modelId: string) => {
+    setDraft((prev) => ({ ...prev, [productId]: (prev[productId] || []).filter((id) => id !== modelId) }))
   }
 
-  const addAllShownToRow = (productId: string) => {
-    setDraft((prev) => {
-      const current = prev[productId] || []
-      const set = new Set(current)
-      for (const model of visibleModels) set.add(model.id)
-      return { ...prev, [productId]: Array.from(set) }
+  /** Put models on a row, and on its category's list if they were not there. */
+  const addModelsToRow = (product: CompatibilityProduct, added: PhoneModel[]) => {
+    const slug = product.category || ""
+    setModels((prev) => {
+      const byId = new Map(prev.map((m) => [m.id, m]))
+      for (const model of added) byId.set(model.id, model)
+      return Array.from(byId.values())
     })
+    setAddedIds((prev) => ({
+      ...prev,
+      [slug]: Array.from(new Set([...(prev[slug] || []), ...added.map((m) => m.id)])),
+    }))
+    setDraft((prev) => ({
+      ...prev,
+      [product.id]: Array.from(new Set([...(prev[product.id] || []), ...added.map((m) => m.id)])),
+    }))
+  }
+
+  const tickForRow = async (product: CompatibilityProduct, chosen: ModelOption[]) => {
+    if (chosen.every((option) => option.model)) {
+      addModelsToRow(product, chosen.map((option) => option.model as PhoneModel))
+      return
+    }
+
+    // Some are only names so far; ticking them adds them to the model list.
+    setCreatingModel(true)
+    try {
+      addModelsToRow(product, await modelsForOptions(chosen))
+    } catch (error: any) {
+      if (String(error?.message || "").includes("Phone model tables not found")) {
+        setTableMissing(true)
+      }
+      toast.error(error?.message || "Could not add the phone model")
+    } finally {
+      setCreatingModel(false)
+    }
   }
 
   const clearRow = (productId: string) => {
@@ -465,12 +495,7 @@ export default function CompatibilityImportModal({
         modelCode: newModelCode.trim() || undefined,
       })
 
-      setModels((prev) => (prev.some((m) => m.id === model.id) ? prev : [...prev, model]))
-      setDraft((prev) => {
-        const current = prev[product.id] || []
-        if (current.includes(model.id)) return prev
-        return { ...prev, [product.id]: [...current, model.id] }
-      })
+      addModelsToRow(product, [model])
 
       setNewModelName("")
       setNewModelCode("")
@@ -566,7 +591,9 @@ export default function CompatibilityImportModal({
   }
 
   const busy = running || saving || creatingModel
-  const shownPart = COMPATIBLE_PARTS.find((part) => part.key === partFilter)
+  const shownCategory = categoryTabs.find((category) => category.slug === categoryFilter)
+  const categoryNameOf = (product: CompatibilityProduct) =>
+    categoryTabs.find((category) => category.slug === (product.category || ""))?.name || ""
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50">
@@ -622,36 +649,37 @@ export default function CompatibilityImportModal({
         )}
 
         {/* ---------------------------------------------------------------- */}
-        {/* Manual: part on the left, the phones it fits on the right         */}
+        {/* Manual: product on the left, the phones it fits on the right      */}
         {/* ---------------------------------------------------------------- */}
         {tab === "manual" && (
           <div className="flex-1 min-h-0 flex flex-col p-5 pt-4 gap-3">
             <p className="text-sm text-muted-foreground">
-              Pick a part on the left, then tick every phone it fits on the right. One part can carry
-              as many phones as you like - it stays <strong>one product with one stock count</strong>.
+              Pick a product on the left, then tick every phone it fits on the right. One product can
+              carry as many phones as you like - it stays <strong>one product with one stock count</strong>.
+              Each category lists only its own models.
             </p>
 
-            <div className="flex flex-wrap gap-2" role="group" aria-label="Show one kind of part">
-              {[{ key: "all" as const, plural: "All parts" }, ...COMPATIBLE_PARTS].map((part) => {
+            <div className="flex flex-wrap gap-2 shrink-0 max-h-28 overflow-y-auto" role="group" aria-label="Show one category">
+              {[{ slug: null, name: "All" }, ...categoryTabs].map((category) => {
                 const count =
-                  part.key === "all"
+                  category.slug === null
                     ? listedProducts.length
-                    : listedProducts.filter((product) => product.part.key === part.key).length
+                    : listedProducts.filter((product) => (product.category || "") === category.slug).length
                 return (
                   <Button
-                    key={part.key}
+                    key={category.slug ?? "all categories"}
                     type="button"
                     size="sm"
-                    variant={partFilter === part.key ? "default" : "outline"}
-                    aria-pressed={partFilter === part.key}
+                    variant={categoryFilter === category.slug ? "default" : "outline"}
+                    aria-pressed={categoryFilter === category.slug}
                     onClick={() => {
-                      setPartFilter(part.key)
+                      setCategoryFilter(category.slug)
                       setBrandFilter("")
                       setOpenRow(null)
                     }}
                     disabled={busy}
                   >
-                    {part.plural} ({count})
+                    {category.name} ({count})
                   </Button>
                 )
               })}
@@ -664,7 +692,7 @@ export default function CompatibilityImportModal({
                   type="text"
                   value={productSearch}
                   onChange={(e) => setProductSearch(e.target.value)}
-                  placeholder="Search a part by name, SKU or brand..."
+                  placeholder="Search a product by name, SKU or brand..."
                   className="pl-9"
                   disabled={busy}
                 />
@@ -674,7 +702,7 @@ export default function CompatibilityImportModal({
                 onChange={(e) => setBrandFilter(e.target.value)}
                 className="px-3 py-2 border border-border rounded-lg bg-background text-sm"
                 disabled={busy}
-                aria-label="Filter parts by brand"
+                aria-label="Filter products by brand"
               >
                 <option value="">All brands</option>
                 {productBrands.map((name) => (
@@ -700,17 +728,16 @@ export default function CompatibilityImportModal({
                 </div>
               ) : visibleProducts.length === 0 ? (
                 <div className="p-8 text-center text-sm text-muted-foreground">
-                  {partRows.length > 0
+                  {categoryRows.length > 0
                     ? "Nothing matches this search."
-                    : `No ${shownPart?.plural || "parts"} in the catalogue yet. ` +
-                      `Add one with Add Product${shownPart ? ` in the ${shownPart.label} category` : ""}.`}
+                    : `No ${shownCategory ? `${shownCategory.name} ` : ""}products yet. Add one with Add Product.`}
                 </div>
               ) : (
                 <table className="w-full text-sm">
                   <thead className="bg-muted sticky top-0 z-10">
                     <tr>
                       <th className="text-left p-2 w-10">#</th>
-                      <th className="text-left p-2 w-[38%]">{shownPart?.label || "Part"}</th>
+                      <th className="text-left p-2 w-[38%]">{shownCategory?.name || "Product"}</th>
                       <th className="text-left p-2">Compatible phone models</th>
                     </tr>
                   </thead>
@@ -730,7 +757,7 @@ export default function CompatibilityImportModal({
                           <td className="p-2">
                             <span className="block font-medium">{product.name}</span>
                             <span className="block text-xs text-muted-foreground">
-                              {[product.sku, product.brand, product.part.label]
+                              {[product.sku, product.brand, categoryNameOf(product)]
                                 .filter(Boolean)
                                 .join(" · ")}
                             </span>
@@ -748,7 +775,7 @@ export default function CompatibilityImportModal({
                                     {model?.label || "Model"}
                                     <button
                                       type="button"
-                                      onClick={() => toggleModelForRow(product.id, modelId)}
+                                      onClick={() => removeModelFromRow(product.id, modelId)}
                                       disabled={busy}
                                       className="text-muted-foreground hover:text-destructive"
                                       aria-label={`Remove ${model?.label || "model"}`}
@@ -798,7 +825,7 @@ export default function CompatibilityImportModal({
                                       type="text"
                                       value={modelSearch}
                                       onChange={(e) => setModelSearch(e.target.value)}
-                                      placeholder="Search phone model, code or alias..."
+                                      placeholder={`Search ${categoryNameOf(product)} models...`}
                                       className="w-full pl-8 pr-2 py-1.5 text-xs border border-border rounded-md bg-background"
                                       autoFocus
                                     />
@@ -807,11 +834,11 @@ export default function CompatibilityImportModal({
                                     type="button"
                                     size="sm"
                                     variant="outline"
-                                    onClick={() => addAllShownToRow(product.id)}
-                                    disabled={busy || visibleModels.length === 0}
+                                    onClick={() => tickForRow(product, visibleOptions)}
+                                    disabled={busy || visibleOptions.length === 0}
                                   >
                                     <Check className="w-3.5 h-3.5 mr-1.5" />
-                                    Add all shown ({visibleModels.length})
+                                    Add all shown ({visibleOptions.length})
                                   </Button>
                                   <Button
                                     type="button"
@@ -833,7 +860,7 @@ export default function CompatibilityImportModal({
                                     <p className="text-[11px] text-muted-foreground mb-2">
                                       Not in the list? Add the phone here - it is saved to the phone
                                       model catalogue (so the product form&apos;s <strong>Model</strong>{" "}
-                                      dropdown offers it too) and ticked on this part right away.
+                                      dropdown offers it too) and ticked on this product right away.
                                     </p>
                                     <div className="grid grid-cols-1 sm:grid-cols-[auto_1fr_1fr_auto] gap-2">
                                       <select
@@ -857,6 +884,8 @@ export default function CompatibilityImportModal({
                                         placeholder="Phone model (e.g. Redmi Note 14)"
                                         className="px-2 py-1.5 text-xs border border-border rounded-md bg-background"
                                         disabled={busy}
+                                        list="compatible-model-names"
+                                        autoComplete="off"
                                         onKeyDown={(e) => {
                                           if (e.key === "Enter") {
                                             e.preventDefault()
@@ -864,6 +893,11 @@ export default function CompatibilityImportModal({
                                           }
                                         }}
                                       />
+                                      <datalist id="compatible-model-names">
+                                        {nameSuggestions.map((name) => (
+                                          <option key={name} value={name} />
+                                        ))}
+                                      </datalist>
                                       <input
                                         type="text"
                                         value={newModelCode}
@@ -895,9 +929,9 @@ export default function CompatibilityImportModal({
                                 )}
 
                                 <div className="max-h-52 overflow-y-auto border border-border rounded-md">
-                                  {phoneModels.length === 0 ? (
+                                  {rowOptions.length === 0 ? (
                                     <p className="p-3 text-xs text-muted-foreground">
-                                      No phone models yet. Use{" "}
+                                      No {categoryNameOf(product)} models yet. Use{" "}
                                       <button
                                         type="button"
                                         onClick={() => openNewModelForm(product)}
@@ -907,9 +941,9 @@ export default function CompatibilityImportModal({
                                       </button>{" "}
                                       to add the first one, or import a sheet.
                                     </p>
-                                  ) : visibleModels.length === 0 ? (
+                                  ) : visibleOptions.length === 0 ? (
                                     <p className="p-3 text-xs text-muted-foreground">
-                                      No model matches this search.{" "}
+                                      No {categoryNameOf(product)} model matches this search.{" "}
                                       <button
                                         type="button"
                                         onClick={() => openNewModelForm(product)}
@@ -920,10 +954,11 @@ export default function CompatibilityImportModal({
                                     </p>
                                   ) : (
                                     <ul className="divide-y divide-border">
-                                      {visibleModels.map((model) => {
-                                        const checked = selectedIds.includes(model.id)
+                                      {visibleOptions.map((option) => {
+                                        const { model } = option
+                                        const checked = Boolean(model && selectedIds.includes(model.id))
                                         return (
-                                          <li key={model.id}>
+                                          <li key={option.key}>
                                             <label
                                               className={`flex items-center gap-2 px-2.5 py-1.5 cursor-pointer text-xs ${
                                                 checked ? "bg-primary/5" : "hover:bg-muted"
@@ -932,13 +967,17 @@ export default function CompatibilityImportModal({
                                               <input
                                                 type="checkbox"
                                                 checked={checked}
-                                                onChange={() => toggleModelForRow(product.id, model.id)}
+                                                onChange={() =>
+                                                  checked && model
+                                                    ? removeModelFromRow(product.id, model.id)
+                                                    : tickForRow(product, [option])
+                                                }
                                                 disabled={busy}
                                                 className="w-3.5 h-3.5 accent-primary"
                                               />
                                               <span className="flex-1 min-w-0 truncate">
-                                                {model.label}
-                                                {model.model_code ? (
+                                                {option.label}
+                                                {model?.model_code ? (
                                                   <span className="text-muted-foreground">
                                                     {" "}
                                                     · {model.model_code}

@@ -1,5 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js'
-import { chunkIds, selectInChunks } from './chunked-select'
+import { chunkIds, selectAll, selectInChunks } from './chunked-select'
 
 /**
  * Helpers shared by the admin and storefront compatibility endpoints.
@@ -114,6 +114,27 @@ export function normalizeModelName(raw: string): string {
 }
 
 /**
+ * The phone a product is itself named after: brand + specs.model, cleaned the
+ * way a phone model name is stored. Null when it names no phone.
+ */
+export function ownModelOf(product: { brand?: string | null; specs?: any }): { brand: string; name: string } | null {
+  const brand = String(product.brand || '').trim()
+  if (!brand || /^(other|unknown|n\/a)$/i.test(brand)) return null
+
+  let specs = product.specs
+  if (typeof specs === 'string') {
+    try {
+      specs = JSON.parse(specs)
+    } catch {
+      return null
+    }
+  }
+
+  const name = normalizeModelName(stripBrandPrefix(String(specs?.model || ''), brand))
+  return name && name.toLowerCase() !== 'custom' ? { brand, name } : null
+}
+
+/**
  * How a product's own name says it fits a phone, when no link says so.
  *
  *   'name'          "Samsung A50 Charging PCB" for a Samsung A50
@@ -127,24 +148,12 @@ export function matchOwnModel(
   phone: { brand: string; name: string }
 ): 'name' | 'part_of_name' | null {
   const tidy = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
-  const brand = String(product.brand || '').trim()
-  if (!brand || tidy(brand) !== tidy(phone.brand)) return null
-
-  let specs = product.specs
-  if (typeof specs === 'string') {
-    try {
-      specs = JSON.parse(specs)
-    } catch {
-      return null
-    }
-  }
-
-  const own = normalizeModelName(stripBrandPrefix(String(specs?.model || ''), brand))
+  const own = ownModelOf(product)
   const wanted = tidy(phone.name)
-  if (!own || !wanted) return null
-  if (tidy(own) === wanted) return 'name'
+  if (!own || !wanted || tidy(own.brand) !== tidy(phone.brand)) return null
+  if (tidy(own.name) === wanted) return 'name'
 
-  const parts = own.split(/[/,|&]/).map((part) => tidy(stripBrandPrefix(part, brand)))
+  const parts = own.name.split(/[/,|&]/).map((part) => tidy(stripBrandPrefix(part, own.brand)))
   return parts.includes(wanted) ? 'part_of_name' : null
 }
 
@@ -233,10 +242,12 @@ const MODEL_CACHE_MS = 30_000
 async function loadSearchableModels(supabase: SupabaseClient): Promise<SearchableModel[]> {
   if (modelCache && Date.now() - modelCache.at < MODEL_CACHE_MS) return modelCache.models
 
-  const { data, error } = await supabase
-    .from('phone_models')
-    .select('id, name, model_code, aliases, brands:brand_id (name)')
-    .limit(5000)
+  const { data, error } = await selectAll(() =>
+    supabase
+      .from('phone_models')
+      .select('id, name, model_code, aliases, brands:brand_id (name)')
+      .order('id')
+  )
 
   if (error) {
     if (!isMissingRelation(error)) {

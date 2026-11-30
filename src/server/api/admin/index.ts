@@ -37,6 +37,7 @@ import {
   getProductCompatibilityHandler,
   setProductCompatibilityHandler,
   bulkProductCompatibilityHandler,
+  phoneModelCategoriesHandler,
   productsForPhoneModelsHandler,
 } from './phone-models'
 import { importCompatibilityHandler } from './compatibility-import'
@@ -113,6 +114,7 @@ router.get('/products/:id/compatibility', getProductCompatibilityHandler)
 router.put('/products/:id/compatibility', setProductCompatibilityHandler)
 
 router.get('/phone-models', getPhoneModelsHandler)
+router.get('/phone-models/categories', phoneModelCategoriesHandler)
 router.get('/phone-models/products', productsForPhoneModelsHandler)
 router.post('/phone-models', createPhoneModelHandler)
 router.post('/phone-models/bulk', bulkCreatePhoneModelsHandler)
